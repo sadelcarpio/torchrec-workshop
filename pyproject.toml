@@ -1,0 +1,37 @@
+[project]
+name = "torchrec-workshop"
+version = "0.1.0"
+requires-python = ">=3.12"
+# Lo único necesario para lanzar corridas en Modal.
+dependencies = ["modal==1.7.0"]
+
+[dependency-groups]
+# Para preparar los datos y correr train.py en una máquina Linux con GPU NVIDIA:
+#   uv sync --group train
+# Mismas versiones que la imagen de Modal (runner.py).
+train = [
+    "torch==2.14.1; sys_platform == 'linux'",
+    "fbgemm-gpu==1.9.0; sys_platform == 'linux'",
+    "torchrec==1.9.2; sys_platform == 'linux'",
+    "numpy==2.5.5",
+    "pandas==3.1.2",
+    "pyarrow==26.0.1",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+fbgemm-gpu = { index = "pytorch-cu130" }
+torchrec = { index = "pytorch-cu130" }
+
+# `workshop` (datos, loop, evaluación) se instala como paquete: los train.py lo importan.
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["workshop"]

@@ -1,0 +1,73 @@
+name: run-submission
+
+# Corre en Modal las entregas que llegan a main. NUNCA en pull_request/pull_request_target:
+# el código de un fork solo se ejecuta después de que el instructor hace merge.
+on:
+  push:
+    branches: [main]
+    paths: ["submissions/**"]
+  workflow_dispatch:
+    inputs:
+      user:
+        description: "Usuario (carpeta en submissions/) a volver a correr"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      users: ${{ steps.users.outputs.users }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: users
+        env:
+          BEFORE: ${{ github.event.before }}
+          ONLY_USER: ${{ inputs.user }}
+        run: |
+          users=$(bash scripts/changed-submissions.sh)
+          echo "Entregas a correr: $users"
+          echo "users=$users" >> "$GITHUB_OUTPUT"
+
+  # Un job por usuario: cada participante tiene su propio log en la pestaña Actions,
+  # aunque un mismo push traiga varias entregas.
+  train:
+    needs: detect
+    if: needs.detect.outputs.users != '[]'
+    name: train (${{ matrix.user }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        user: ${{ fromJSON(needs.detect.outputs.users) }}
+    # Si alguien vuelve a enviar mientras su corrida anterior sigue, la nueva espera.
+    concurrency:
+      group: train-${{ matrix.user }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install modal==1.7.0
+      - name: Entrenar en Modal
+        env:
+          SUBMISSION_USER: ${{ matrix.user }}
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          WORKSHOP_GPU: ${{ vars.WORKSHOP_GPU || 'A10G' }}
+          WORKSHOP_DATA: ${{ vars.WORKSHOP_DATA || '1k' }}
+          WORKSHOP_TIMEOUT: "600"
+        run: |
+          [[ "$SUBMISSION_USER" =~ ^[A-Za-z0-9-]+$ ]] || exit 1
+          modal run runner.py --user "$SUBMISSION_USER" --script "submissions/$SUBMISSION_USER/train.py"
