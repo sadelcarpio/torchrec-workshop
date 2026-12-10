@@ -86,8 +86,9 @@ Cómo se arma y se opera la infraestructura. El contexto y las decisiones están
 - v2 en 2 × A10G (1K): ~35 s de punta a punta con la imagen en caché, recall@100 ≈ 0,029
   frente a 0,0048 de popularidad. El planner por defecto deja todo `table_wise` repartido
   entre las dos GPUs.
-- T4 (sm_75) falló con la plantilla anterior; el log de Modal sale cortado y no se vio la causa.
-  Usar A10G o L4.
+- T4 (sm_75): v1 (1 GPU) funciona, a la mitad de velocidad que A10G. v2 (2 GPUs) falla con
+  `no kernel image is available` en `permute_2D_lengths_kernel` de fbgemm: las ruedas cu130 de
+  fbgemm-gpu no traen ese kernel para sm_75, y el input dist de DMP lo usa. Usar A10G o L4.
 
 ## Pendiente de verificar
 

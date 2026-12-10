@@ -81,7 +81,8 @@ def train(script: str, user: str, gpus: int, data: str) -> None:
     workdir = Path("/tmp/run")
     workdir.mkdir(parents=True, exist_ok=True)
     (workdir / "train.py").write_text(script)
-    print(f"[runner] usuario={user} gpu={GPU}:{gpus} datos={data}", flush=True)
+    names = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True)
+    print(f"[runner] usuario={user} gpus={gpus} ({names.stdout.strip().replace(chr(10), ', ')}) datos={data}", flush=True)
     env = {**os.environ, **LOOPBACK_ENV, "DATA_DIR": f"{DATA_DIR}/kuairand-{data}"}
     cmd = ["python", "train.py"] if gpus == 1 else [*torchrun(gpus), "train.py"]
     result = subprocess.run(cmd, cwd=workdir, env=env, stdout=sys.stdout, stderr=sys.stderr)
