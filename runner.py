@@ -1,6 +1,6 @@
 """App de Modal del workshop: corre el `train.py` de un participante.
 
-    modal run runner.py --user <usuario> --script submissions/<usuario>/train.py   # una entrega
+    modal run --name train-<usuario> runner.py --user <usuario> --script submissions/<usuario>/train.py   # una entrega
     modal run runner.py::prepare_data --version 1k   # una vez: descarga KuaiRand al Volume
     modal run runner.py::smoke           # chequeo: 2 GPUs visibles, NCCL y torchrec importan
 
@@ -128,4 +128,5 @@ def main(user: str, script: str) -> None:
     if not gpus or not data:
         raise SystemExit(f'{script} tiene que declarar GPUS = 1 o 2 y DATA = "pure" o "1k" (ver ejemplos/)')
     n = int(gpus.group(1))
+    app.set_tags({"user": user})  # para filtrar: modal billing report --tag-names user
     train.with_options(gpu=f"{GPU}:{n}").remote(text, user, n, data.group(1))

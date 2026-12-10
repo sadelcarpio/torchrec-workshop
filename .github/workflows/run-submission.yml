@@ -69,4 +69,4 @@ jobs:
           WORKSHOP_TIMEOUT: "600"
         run: |
           [[ "$SUBMISSION_USER" =~ ^[A-Za-z0-9-]+$ ]] || exit 1
-          modal run runner.py --user "$SUBMISSION_USER" --script "submissions/$SUBMISSION_USER/train.py"
+          modal run --name "train-$SUBMISSION_USER" runner.py --user "$SUBMISSION_USER" --script "submissions/$SUBMISSION_USER/train.py"
