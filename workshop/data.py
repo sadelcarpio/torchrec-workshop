@@ -5,6 +5,7 @@ participante convierte en KeyedJaggedTensor como quiera.
 """
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,8 +80,16 @@ def history(users: np.ndarray, videos: np.ndarray, length: int) -> np.ndarray:
     return hist
 
 
-def load_data(data_dir: str, test_fraction: float, history_len: int, eval_min_train_clicks: int) -> Data:
-    root = Path(data_dir)
+def load_data(
+    data_dir: str | None = None, test_fraction: float = 0.1, history_len: int = 20, eval_min_train_clicks: int = 5
+) -> Data:
+    """Carga KuaiRand desde `data_dir` (por defecto, la variable DATA_DIR) y hace el split temporal.
+
+    test_fraction: el último 10% del tiempo (por clics) va a test.
+    history_len: cuántos videos clicados antes describen al usuario.
+    eval_min_train_clicks: el pool de candidatos son videos con al menos estos clics en train.
+    """
+    root = Path(data_dir or os.environ.get("DATA_DIR", "/data/kuairand-pure"))
     meta = json.loads((root / "meta.json").read_text())
     inter = pd.read_parquet(root / "interactions.parquet")
     videos = pd.read_parquet(root / "videos.parquet", columns=["author_idx", "music_idx", "upload_ts"])

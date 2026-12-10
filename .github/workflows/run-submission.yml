@@ -66,7 +66,6 @@ jobs:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
           WORKSHOP_GPU: ${{ vars.WORKSHOP_GPU || 'A10G' }}
-          WORKSHOP_DATA: ${{ vars.WORKSHOP_DATA || '1k' }}
           WORKSHOP_TIMEOUT: "600"
         run: |
           [[ "$SUBMISSION_USER" =~ ^[A-Za-z0-9-]+$ ]] || exit 1

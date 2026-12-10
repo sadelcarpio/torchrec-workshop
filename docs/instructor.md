@@ -7,9 +7,10 @@ Cómo se arma y se opera la infraestructura. El contexto y las decisiones están
 
 | Archivo | Qué hace |
 |---|---|
-| `runner.py` | App de Modal: imagen con torch 2.14.1 + fbgemm-gpu 1.9.0 + torchrec 1.9.2 (cu130), función `train` con `torchrun` en N GPUs, `prepare_data` y `smoke`. |
-| `workshop/` | Parte fija: `data.py` (carga, split temporal, pool de evaluación y las features de cada torre), `harness.py` (procesos distribuidos, loop, logs, recall@K, interfaz `Recipe`), `plan.py` (`print_plan`, la tabla del plan de sharding; lo único que importa TorchRec), `prepare_data.py` (descarga KuaiRand `1k` o `pure` en bloques paralelos y genera los parquet). Viaja en la imagen; los PRs no pueden tocarlo. |
-| `submissions/_template/train.py` | Plantilla para los participantes: solo lo de TorchRec (features → KJT, tablas, modelo, sharding, optimizadores) en un `Recipe`. |
+| `runner.py` | App de Modal: imagen con torch 2.14.1 + fbgemm-gpu 1.9.0 + torchrec 1.9.2 (cu130), función `train` (lee `GPUS` y `DATA` del script como texto: 1 GPU → `python`, 2 → `torchrun`), `prepare_data` y `smoke`. |
+| `workshop/` | Parte fija: `data.py` (carga, split temporal, pool de evaluación y las features de cada torre), `harness.py` (`train_batches`, que reparte por GPU si hay varias, y `evaluate`, el recall@K), `plan.py` (`print_plan`, la tabla del plan de sharding; lo único que importa TorchRec), `prepare_data.py` (descarga KuaiRand `1k` o `pure` en bloques paralelos y genera los parquet). Viaja en la imagen; los PRs no pueden tocarlo. |
+| `ejemplos/v1_two_tower.py` | Lección 1: KJT + EBC + loop de PyTorch, 1 GPU, Pure. |
+| `ejemplos/v2_sharding.py` | Lección 2: lo mismo con DMP (model parallel en tablas, DDP en MLPs), 2 GPUs, 1K. Los participantes copian uno de los dos a `submissions/<usuario>/train.py`. |
 | `.github/workflows/check-submission.yml` | En cada PR: solo toca `submissions/<autor>/`, hay `train.py`, compila, tamaños. No ejecuta código ni tiene secrets. |
 | `.github/workflows/run-submission.yml` | En push a `main`: detecta entregas cambiadas y lanza un job por usuario en Modal. |
 | `scripts/` | La lógica de los dos workflows, en bash, para poder probarla localmente. |
@@ -24,7 +25,7 @@ Cómo se arma y se opera la infraestructura. El contexto y las decisiones están
    de GitHub, Settings → Secrets and variables → Actions:
    - Secrets: `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
    - Variables (opcionales): `WORKSHOP_GPU` = `L4`, `A10G`, `A100` o `H100` (por defecto
-     `A10G`); `WORKSHOP_DATA` = `1k` (por defecto) o `pure`.
+     `A10G`). Las GPUs y los datos los declara cada script (`GPUS`, `DATA`).
 4. **Datos en el Volume** (una vez). La demo usa KuaiRand-1K **sin filtrar**: cada video,
    autor y tema musical tiene su fila en las tablas, aunque casi no tenga clics, para que el
    sharding se vea a escala real. `pure` queda para pruebas rápidas.
@@ -44,9 +45,10 @@ Cómo se arma y se opera la infraestructura. El contexto y las decisiones están
    ```bash
    uv run modal run runner.py::smoke
    ```
-6. **Corrida completa** con la plantilla, primero en una GPU barata y al final en la de la demo:
+6. **Corrida completa** de los dos ejemplos:
    ```bash
-   WORKSHOP_GPU=L4 uv run modal run runner.py --user ensayo --script submissions/_template/train.py
+   uv run modal run runner.py --user ensayo --script ejemplos/v1_two_tower.py   # 1 GPU, Pure
+   uv run modal run runner.py --user ensayo --script ejemplos/v2_sharding.py    # 2 GPUs, 1K
    ```
 7. **Protección de `main`** (Settings → Branches): exigir PR y el check `check-submission`. Así
    nadie empuja directo y ningún PR cambia `runner.py`, los workflows ni la carpeta de otro.
@@ -80,8 +82,12 @@ Cómo se arma y se opera la infraestructura. El contexto y las decisiones están
 - `block_network=True` con 2 GPUs: NCCL y el all-to-all de TorchRec funcionan. `--standalone`
   **no** sirve sin red (busca el host `modal` por DNS y se cuelga); `runner.py` usa
   `--master_addr=127.0.0.1` y `NCCL_SOCKET_IFNAME=lo`.
-- Plantilla en 2 × A10G: ~40 s de punta a punta con la imagen en caché (20 s de entrenamiento y
-  evaluación), recall@100 ≈ 0,023 frente a 0,0048 de popularidad.
+- v1 en 1 × A10G (Pure): recall@100 ≈ 0,35 frente a 0,21 de popularidad.
+- v2 en 2 × A10G (1K): ~35 s de punta a punta con la imagen en caché, recall@100 ≈ 0,029
+  frente a 0,0048 de popularidad. El planner por defecto deja todo `table_wise` repartido
+  entre las dos GPUs.
+- T4 (sm_75) falló con la plantilla anterior; el log de Modal sale cortado y no se vio la causa.
+  Usar A10G o L4.
 
 ## Pendiente de verificar
 

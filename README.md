@@ -1,134 +1,157 @@
-# Workshop de TorchRec: two-tower en 2 GPUs
+# Workshop de TorchRec: un two-tower con millones de embeddings
 
-Vas a entrenar un modelo de recuperación *two-tower* con [TorchRec](https://github.com/meta-pytorch/torchrec)
-sobre datos reales de una app de short video, con las tablas de embeddings repartidas
-(*shardeadas*) entre 2 GPUs. Tú escribes el `train.py`; el repo lo corre en la nube y tú miras
-el log en vivo.
+Si ya sabes PyTorch, aquí vas a ver qué agrega [TorchRec](https://github.com/meta-pytorch/torchrec)
+y cuándo hace falta. Son dos pasos sobre el mismo modelo:
+
+| | Qué aprendes | Datos | GPUs |
+|---|---|---|---|
+| **v1** [`ejemplos/v1_two_tower.py`](ejemplos/v1_two_tower.py) | Las piezas básicas: `KeyedJaggedTensor` y `EmbeddingBagCollection`. El resto es PyTorch normal. | KuaiRand-Pure (48 mil ids) | 1 |
+| **v2** [`ejemplos/v2_sharding.py`](ejemplos/v2_sharding.py) | Repartir las tablas entre GPUs con `DistributedModelParallel`. | KuaiRand-1K (8,4 M ids, 2 GB) | 2 |
+
+Cada script se lee de arriba abajo. v2 es v1 más unas 15 líneas marcadas con `v2:`. Para verlas:
+`diff ejemplos/v1_two_tower.py ejemplos/v2_sharding.py`.
+
+## El problema
+
+Una app de short video ([KuaiRand](https://kuairand.com/)): dado un usuario y los últimos 20
+videos que clicó, encontrar los videos que va a clicar. Un **two-tower** tiene dos redes:
+una convierte al usuario en un vector y otra convierte a cada video en un vector. El puntaje
+es el producto punto, así que recomendar es buscar los vectores de video más cercanos.
+
+Los ids (usuario, video, autor, música) entran por **tablas de embeddings**: una fila
+entrenable por id. En recsys esas tablas son casi todo el modelo. En v2 son 8,4 M de filas
+contra 115 mil pesos de las MLPs.
+
+**Evaluación:** se corta el tiempo en un punto. Se entrena con los clics anteriores y se mide
+**recall@K** con los posteriores: de los videos que el usuario clicó después del corte,
+cuántos quedan entre los K más cercanos a su vector. Se compara con recomendar lo más
+popular. Los videos candidatos son los ya publicados y con al menos 5 clics antes del corte
+(en 1K, muchos clics de test son de videos que aún no existían).
+
+## v1: las piezas básicas
+
+- **`KeyedJaggedTensor` (KJT):** un batch de ids de varias features donde cada fila tiene su
+  propio largo. Un usuario clicó 3 videos y otro 20, y la KJT guarda solo los ids reales,
+  sin relleno: `keys`, `lengths` (cuántos ids por fila y feature) y `values` (los ids seguidos).
+- **`EmbeddingBagCollection` (EBC):** varias tablas que se consultan de una vez con una KJT
+  y devuelven un vector por feature y fila. Una tabla puede servir a varias features: el
+  video candidato y el historial comparten la tabla de videos. Con `pooling=MEAN`, los 20
+  videos del historial se vuelven su promedio.
+
+Todo lo demás es PyTorch: `nn.Module`, `Adam` y el loop `forward → loss → backward → step`.
+La pérdida es un softmax *in-batch*: para el usuario de la fila b, su video es el correcto
+y los videos de las demás filas hacen de negativos. Lleva la corrección **logQ**: sin ella, el
+modelo hunde a los videos populares porque casi siempre aparecen como negativos.
+
+Salida en Modal (1 × A10G, Pure):
+
+```
+tablas: 48,580 filas x 64 = 0.01 GB en fp32
+epoch 0 | loss 8.2489 | 457,647 ej/s
+  modelo recall@10=0.0614 recall@50=0.1728 recall@100=0.2659 | popularidad recall@10=0.0464 recall@50=0.1343 recall@100=0.2094
+epoch 2 | loss 7.3222 | 697,960 ej/s
+  modelo recall@10=0.0819 recall@50=0.2378 recall@100=0.3530 | popularidad recall@10=0.0464 recall@50=0.1343 recall@100=0.2094
+```
+
+## v2: repartir las tablas (sharding)
+
+Con 1K las tablas pesan 2 GB, y en producción pesan cientos de GB: no caben en una GPU. Un
+modelo de recsys tiene dos partes que se reparten distinto:
+
+| | Embeddings | MLPs |
+|---|---|---|
+| Tamaño | Enormes | Pequeñas |
+| Qué usa cada paso | Unas pocas filas | Todos los pesos |
+| Cómo se reparten | **Model parallel**: cada GPU guarda una parte de las tablas | **Data parallel**: cada GPU tiene una copia y se promedian los gradientes (DDP) |
+
+`DistributedModelParallel(model)` (DMP) arma las dos cosas. Para las tablas, un *planner*
+decide dónde va cada una según su tamaño y cuánto se usa:
+
+- `table_wise`: la tabla entera en una GPU. Es lo que eligió aquí.
+- `row_wise`: las filas repartidas entre GPUs, para una tabla que no cabe en una sola.
+- `column_wise`: las columnas del embedding repartidas.
+- `data_parallel`: una copia en cada GPU, para tablas pequeñas.
+
+Cuando una GPU necesita filas que están en otra, DMP las pide con un *all-to-all*. El modelo
+no cambia: sigue siendo `model(kjt)`.
+
+v2 cambia una cosa más, el optimizador de los embeddings. Adam normal guarda un gradiente
+del tamaño de la tabla, casi todo ceros, más dos copias de estado. TorchRec actualiza solo
+las filas usadas, dentro del backward. Con `_apply_optimizer_in_backward` se elige la regla
+(`RowWiseAdagrad`: un número por fila), y Adam queda solo para las MLPs.
+
+Salida en Modal (2 × A10G, 1K, ~35 s en total):
+
+```
+tablas: 8,402,953 filas x 64 = 2.00 GB en fp32
+plan de sharding:
+  tabla                 filas  MB (fp32)  tipo          ranks
+  t_user                1,000        0.2  table_wise    [1]
+  t_video           4,371,868    1,067.4  table_wise    [0]
+  t_author          1,407,475      343.6  table_wise    [0]
+  t_music           2,622,610      640.3  table_wise    [1]
+epoch 0 | loss 6.3895 | ...
+  modelo recall@10=0.0044 recall@50=0.0140 recall@100=0.0236 | popularidad recall@10=0.0005 recall@50=0.0022 recall@100=0.0048
+epoch 2 | loss 2.4718 | ...
+  modelo recall@10=0.0049 recall@50=0.0162 recall@100=0.0289 | popularidad recall@10=0.0005 recall@50=0.0022 recall@100=0.0048
+```
+
+La pérdida cae de golpe entre épocas porque el modelo memoriza los clics que ya vio, y el
+recall de test casi no acompaña.
 
 ## Cómo enviar tu entrenamiento
 
 1. Haz **fork** de este repo.
-2. Crea tu carpeta con **tu usuario de GitHub exacto** y copia la plantilla:
+2. Copia v1 o v2 a una carpeta con **tu usuario de GitHub exacto**:
    ```bash
    mkdir -p submissions/<tu-usuario>
-   cp submissions/_template/train.py submissions/<tu-usuario>/train.py
+   cp ejemplos/v1_two_tower.py submissions/<tu-usuario>/train.py   # o v2_sharding.py
    ```
-3. Cambia lo que quieras (ideas abajo), haz commit y push a tu fork.
-4. Abre un **Pull Request** hacia `main` de este repo. El check `check-submission` valida que
-   solo toques `submissions/<tu-usuario>/` y que el archivo compile.
-5. Cuando el instructor haga merge, tu entrenamiento arranca solo.
-6. Ve a la pestaña **Actions** → workflow **run-submission** → job **train (&lt;tu-usuario&gt;)**.
-   Ahí ves la salida en vivo (la primera línea tarda ~1 minuto en aparecer).
+   Las líneas `GPUS = ...` y `DATA = ...` del inicio le dicen al runner cuántas GPUs pedir
+   (1 o 2) y qué datos montar (`"pure"` o `"1k"`).
+3. Cambia lo que quieras, haz commit y push a tu fork y abre un **Pull Request** hacia `main`.
+   El check `check-submission` valida que solo toques `submissions/<tu-usuario>/`.
+4. Cuando el instructor haga merge, tu entrenamiento arranca solo. Míralo en **Actions** →
+   **run-submission** → **train (&lt;tu-usuario&gt;)**.
 
-Para volver a enviar: cambia tu `train.py` en tu fork y abre otro PR.
+Cada corrida tiene 10 minutos como máximo y no tiene internet. Para volver a enviar, abre
+otro PR.
 
-## Qué se modifica y qué no
+## Ideas
 
-Tu `train.py` tiene **solo lo de TorchRec**, en una clase `Recipe`:
+**v1**
+- Quita la corrección logQ y compara contra popularidad.
+- Agrega una feature: la música de los videos del historial (`hist_music_id`), que comparte
+  `t_music`. Calcúlala con `data.video_music[hist]`, poniendo -1 donde `hist` es -1.
+- Cambia `DIM`, `TEMPERATURE`, `BATCH_SIZE` o `EPOCHS`.
 
-| En tu `train.py` | En `workshop/` (fijo, no se toca) |
-|---|---|
-| Qué features entran y cómo se arma la `KeyedJaggedTensor` (`make_kjt`) | Carga de datos y split temporal global |
-| Tablas (`EmbeddingBagConfig`) y el modelo con su `EmbeddingBagCollection` | Procesos distribuidos (`torchrun`, NCCL) |
-| Pérdida | Loop de épocas, logs de pérdida y ejemplos/s |
-| Sharding: `SHARDING`, planner, `DistributedModelParallel` | Evaluación recall@K y baseline de popularidad |
-| Optimizadores (fusionado para embeddings + Adam para las MLPs) y el paso de entrenamiento | |
-| `TrainConfig(batch_size=..., epochs=...)` | |
+**v2**
+- Fuerza `row_wise` en `t_video` y compara el plan y los ej/s:
+  ```python
+  from torchrec.distributed.planner import EmbeddingShardingPlanner, ParameterConstraints, Topology
+  from torchrec.distributed.sharding_plan import get_default_sharders
 
-`workshop` te pasa las features de cada torre como diccionarios `nombre -> matriz de ids` de
-numpy (`user_id`, `user_profile`, `hist_video_id` / `video_id`, `author_id`, `music_id`,
-`tag`, `video_profile`; -1 es relleno) y te pide cinco cosas: `build` (modelo shardeado y
-optimizadores), `make_batch`, `train_step`, `embed_users` y `embed_items` (los vectores para
-la evaluación).
-Hay una sexta opcional, `end_epoch`, que se llama antes de evaluar cada época.
-
-**Reglas:** el PR solo puede tocar tu carpeta; cada corrida tiene 10 minutos como máximo y no
-tiene acceso a internet (los datos ya están montados en `/data/kuairand-1k`).
-
-## Qué hace la plantilla
-
-| Paso | Qué ver |
-|---|---|
-| Datos | [KuaiRand-1K](https://kuairand.com/) **completo, sin filtrar**: 4,4 M clics de 1.000 usuarios sobre 4,4 M videos, de 1,4 M autores y 2,6 M temas musicales. Un positivo es un clic. Cada id tiene su fila en las tablas aunque casi no tenga clics, como en producción. |
-| Split | **Temporal global**: un único corte de tiempo para todos. Train = clics antes del corte, test = clics después (último 10 %). El modelo nunca ve el futuro. |
-| Features | Torre de usuario: `user_id`, perfil (bolsa de 26 categorías), historial de los últimos 20 videos clicados. Torre de video: `video_id`, `author_id`, `music_id`, `tag` (multi-valor), perfil del video. |
-| Embeddings | 7 tablas (~2 GB en fp32) en una `EmbeddingBagCollection`. `t_video` (4,4 M filas) la comparten el candidato y el historial del usuario. Las features de largo variable viajan como `KeyedJaggedTensor`. |
-| Sharding | `DistributedModelParallel` + planner. El dict `SHARDING` fija cómo se reparte cada tabla; al arrancar se imprime el plan con el tamaño de cada una. |
-| Entrenamiento | Softmax con negativos *in-batch*, con un loop simple (forward, backward, step). Embeddings con RowWiseAdagrad fusionado: fbgemm actualiza solo las filas usadas dentro del backward, sin `.grad` denso de 2 GB. MLPs con Adam. El porqué está comentado en la sección 3 de la plantilla. |
-| Evaluación | **recall@K** (10, 50, 100) sobre un **pool de candidatos**: videos publicados antes del corte y con ≥5 clics en train (~170 mil), sin recomendar lo ya visto. Se compara con un baseline de popularidad. |
-
-### Por qué un pool de candidatos
-
-En short video casi todo es contenido nuevo: el 41 % de los clics de test son videos publicados
-*después* del corte y el 64 % son videos sin ningún clic en train. Contra los 4,1 M de videos,
-recall@100 no pasa de ~0,5 % y no dice mucho. Un sistema real recupera de un índice de
-contenido "activo"; eso hace el pool, que cubre el 18 % de los clics de test (se imprime al
-arrancar). Las tablas igual tienen todo el vocabulario.
-
-Salida real en Modal (2 × A10G; ~40 s desde `modal run` hasta el final, 20 s de entrenamiento
-y evaluación):
-
-```
-2 GPUs (NVIDIA A10) | {... 'batch_size': 4096, 'epochs': 3, ...}
-split temporal: corte=2022-05-05 17:26:36.674000 | train=3,948,925 | test=438,770 | usuarios en eval=962
-pool de evaluación: 169,797 videos (publicados antes del corte y con >=5 clics en train) | cubre el 18% de los clics de test
-
-plan de sharding:
-  tabla                 filas  MB (fp32)  tipo          ranks
-  t_user                1,000        0.2  table_wise    [0]
-  t_user_profile          836        0.2  table_wise    [1]
-  t_video           4,371,868    1,067.4  row_wise      [0, 1]
-  t_author          1,407,475      343.6  table_wise    [1]
-  t_music           2,622,610      640.3  table_wise    [0]
-  t_tag                    58        0.0  table_wise    [0]
-  t_video_profile          44        0.0  table_wise    [1]
-
-epoch 0 step  100 | loss 7.5412 | 450,795 ej/s
-epoch 0 step  200 | loss 6.3669 | 649,546 ej/s
-...
-== epoch 0 (7s) | modelo recall@10=0.0026 recall@50=0.0087 recall@100=0.0159 | popularidad recall@10=0.0005 recall@50=0.0022 recall@100=0.0048
-...
-== epoch 2 (20s) | modelo recall@10=0.0035 recall@50=0.0129 recall@100=0.0228 | popularidad recall@10=0.0005 recall@50=0.0022 recall@100=0.0048
-listo en 20s
-```
-
-El modelo recupera ~5 veces más que el baseline de popularidad. `t_video` quedó repartida por
-filas entre las dos GPUs y las demás tablas grandes, una en cada una.
-
-## Ideas para modificar
-
-- **Sharding:** cambia `SHARDING` (`ROW_WISE`, `TABLE_WISE`, `COLUMN_WISE`, `DATA_PARALLEL`) y
-  compara el plan y los ejemplos/s. ¿Qué pasa si `t_video` va `TABLE_WISE` a una sola GPU?
-- **Batch:** en recsys se entrenan batches de miles. Prueba 1024 vs 8192 por GPU: más negativos
-  in-batch y menos all-to-all por ejemplo.
-- **Modelo:** `embedding_dim`, la MLP de cada torre, `temperature`, `history_len`.
-- **Épocas:** mira la pérdida al empezar cada época: cae de golpe porque el modelo ya vio esos
-  clics (memoriza). Sube `epochs` y mira si el recall de test acompaña.
-- **Throughput:** cambia el loop por `TrainPipelineSparseDist`, que copia a GPU y hace el
-  all-to-all del batch siguiente mientras calcula el actual. Hay que convertir el batch en una
-  clase `Pipelineable`, envolver la pérdida con `torch.fx.wrap` y llamar `pipeline.detach()`
-  en `end_epoch`. Compara los ejemplos/s.
-- **Optimizador sparse:** cambia `RowWiseAdagrad` por otro de `torchrec.optim` (p. ej. `Adam`)
-  y mira la memoria de GPU y el recall.
-- **Pérdida:** los videos populares aparecen más como negativos in-batch y el modelo aprende a
-  castigarlos. Agrega la corrección logQ (`logits - log_q[video]`, con `data.log_q` guardado en
-  `build`) y mira qué le pasa al recall frente a popularidad.
-- **Features:** agrega el autor de los videos del historial (`hist_author_id`) compartiendo
-  `t_author`. Guarda `data` en `build` y, en `make_batch` y `embed_users`, agrega a `user`
-  `np.where(hist >= 0, data.video_author[hist], -1)` con `hist = user["hist_video_id"]`. Con tanto contenido nuevo, las features que no son el id del video pesan.
-- **Pool:** pasa `eval_min_train_clicks` a `TrainConfig` y mira cómo cambian la cobertura y
-  el recall.
+  planner = EmbeddingShardingPlanner(
+      topology=Topology(world_size=dist.get_world_size(), compute_device="cuda"),
+      constraints={"t_video": ParameterConstraints(sharding_types=["row_wise"])},
+  )
+  plan = planner.collective_plan(model, get_default_sharders())
+  model = DistributedModelParallel(model, device=device, plan=plan)
+  ```
+- Prueba `data_parallel` en `t_user`, que es una tabla pequeña.
+- Sube `DIM` a 256 (las tablas pasan de 8 GB) y mira cómo cambia el plan.
 
 ## Probar en tu máquina (opcional, Linux + GPU NVIDIA)
 
 ```bash
 uv sync --group train
-uv run python -m workshop.prepare_data --version 1k   # 1,1 GB; --version pure (47 MB) es más rápido
-DATA_DIR=data/kuairand-1k uv run torchrun --standalone --nproc_per_node=1 submissions/<tu-usuario>/train.py
+uv run python -m workshop.prepare_data --version pure     # 47 MB; --version 1k baja 1,1 GB
+DATA_DIR=data/kuairand-pure uv run python ejemplos/v1_two_tower.py
+DATA_DIR=data/kuairand-1k uv run torchrun --nproc_per_node=1 ejemplos/v2_sharding.py
 ```
 
-Con una sola GPU no hay all-to-all real, pero sirve para encontrar errores antes de enviar. Con
-1K necesitas ~4 GB de RAM para preparar los datos y ~4 GB de memoria de GPU.
+v2 también corre en 1 GPU, solo que no reparte nada. Con 1K necesitas ~4 GB de RAM para
+preparar los datos y ~4 GB de memoria de GPU.
 
 ## Datos
 

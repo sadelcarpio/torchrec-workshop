@@ -1,14 +1,16 @@
-"""App de Modal del workshop: corre el `train.py` de un participante en 2 GPUs.
+"""App de Modal del workshop: corre el `train.py` de un participante.
 
     modal run runner.py --user <usuario> --script submissions/<usuario>/train.py   # una entrega
     modal run runner.py::prepare_data --version 1k   # una vez: descarga KuaiRand al Volume
     modal run runner.py::smoke           # chequeo: 2 GPUs visibles, NCCL y torchrec importan
 
+El script declara arriba cuántas GPUs usa y qué datos lee (se leen como texto, sin ejecutarlo):
+    GPUS = 1      # 1 -> `python train.py`; 2 -> `torchrun --nproc_per_node=2 train.py`
+    DATA = "pure" # "pure" o "1k"
+
 Variables de entorno (en la máquina que llama a `modal run`, no en el contenedor):
     WORKSHOP_GPU       tipo de GPU (por defecto A10G). Ej.: L4, A10G, A100, H100.
-    WORKSHOP_GPUS      GPUs por corrida (por defecto 2).
     WORKSHOP_TIMEOUT   segundos máximos por corrida (por defecto 600).
-    WORKSHOP_DATA      versión de los datos que lee train.py: 1k (por defecto) o pure.
 """
 
 import os
@@ -20,11 +22,11 @@ from pathlib import Path
 import modal
 
 GPU = os.environ.get("WORKSHOP_GPU", "A10G")
-N_GPUS = int(os.environ.get("WORKSHOP_GPUS", "2"))
 TIMEOUT = int(os.environ.get("WORKSHOP_TIMEOUT", "600"))
 MAX_SCRIPT_BYTES = 200_000
 DATA_DIR = "/data"
-DATA_VERSION = os.environ.get("WORKSHOP_DATA", "1k")
+GPUS_LINE = re.compile(r"^GPUS\s*=\s*([12])\s*(#.*)?$", re.MULTILINE)
+DATA_LINE = re.compile(r"""^DATA\s*=\s*["'](pure|1k)["']\s*(#.*)?$""", re.MULTILINE)
 
 # Versiones compatibles entre sí: fbgemm-gpu 1.9 se compila contra torch 2.14 (tabla
 # _fbgemm_torch_compat_table de fbgemm_gpu) y torchrec 1.9.2 usa fbgemm-gpu 1.9. Las tres
@@ -47,7 +49,7 @@ image = (
         extra_options="--index-strategy unsafe-best-match",
     )
     # PYTHONPATH: los procesos de torchrun también tienen que encontrar el paquete `workshop`.
-    .env({"PYTHONUNBUFFERED": "1", "PYTHONPATH": "/root", "DATA_DIR": f"{DATA_DIR}/kuairand-{DATA_VERSION}"})
+    .env({"PYTHONUNBUFFERED": "1", "PYTHONPATH": "/root"})
     .add_local_python_source("workshop")
 )
 
@@ -57,12 +59,14 @@ data_volume = modal.Volume.from_name("torchrec-workshop-data", create_if_missing
 
 # Sin red (block_network) no hay DNS: con --standalone los procesos buscan al coordinador por el
 # nombre del host ("modal") y se quedan reintentando. Se fija 127.0.0.1 y NCCL usa loopback.
-TORCHRUN = ["torchrun", "--nnodes=1", f"--nproc_per_node={N_GPUS}", "--master_addr=127.0.0.1", "--master_port=29500"]
+def torchrun(gpus: int) -> list[str]:
+    return ["torchrun", "--nnodes=1", f"--nproc_per_node={gpus}", "--master_addr=127.0.0.1", "--master_port=29500"]
+
 LOOPBACK_ENV = {"NCCL_SOCKET_IFNAME": "lo", "GLOO_SOCKET_IFNAME": "lo"}
 
 
 @app.function(
-    gpu=f"{GPU}:{N_GPUS}",
+    gpu=f"{GPU}:2",  # se ajusta por corrida con with_options según GPUS del script
     cpu=8,
     memory=32 * 1024,
     timeout=TIMEOUT,
@@ -73,13 +77,14 @@ LOOPBACK_ENV = {"NCCL_SOCKET_IFNAME": "lo", "GLOO_SOCKET_IFNAME": "lo"}
     block_network=True,
     retries=0,
 )
-def train(script: str, user: str) -> None:
+def train(script: str, user: str, gpus: int, data: str) -> None:
     workdir = Path("/tmp/run")
     workdir.mkdir(parents=True, exist_ok=True)
     (workdir / "train.py").write_text(script)
-    print(f"[runner] usuario={user} gpu={GPU}:{N_GPUS}", flush=True)
-    env = {**os.environ, **LOOPBACK_ENV}
-    result = subprocess.run([*TORCHRUN, "train.py"], cwd=workdir, env=env, stdout=sys.stdout, stderr=sys.stderr)
+    print(f"[runner] usuario={user} gpu={GPU}:{gpus} datos={data}", flush=True)
+    env = {**os.environ, **LOOPBACK_ENV, "DATA_DIR": f"{DATA_DIR}/kuairand-{data}"}
+    cmd = ["python", "train.py"] if gpus == 1 else [*torchrun(gpus), "train.py"]
+    result = subprocess.run(cmd, cwd=workdir, env=env, stdout=sys.stdout, stderr=sys.stderr)
     if result.returncode != 0:
         raise RuntimeError(f"train.py terminó con código {result.returncode}")
 
@@ -93,7 +98,7 @@ def prepare_data(version: str = "1k") -> None:
     data_volume.commit()
 
 
-@app.function(gpu=f"{GPU}:{N_GPUS}", volumes={DATA_DIR: data_volume.read_only()}, block_network=True, timeout=300)
+@app.function(gpu=f"{GPU}:2", volumes={DATA_DIR: data_volume.read_only()}, block_network=True, timeout=300)
 def smoke() -> None:
     """Corre una suma all-reduce entre las GPUs y lista los datos."""
     script = (
@@ -106,8 +111,8 @@ def smoke() -> None:
         "dist.destroy_process_group()\n"
     )
     Path("/tmp/smoke.py").write_text(script)
-    subprocess.run([*TORCHRUN, "/tmp/smoke.py"], env={**os.environ, **LOOPBACK_ENV}, check=True)
-    subprocess.run(["ls", "-la", os.environ["DATA_DIR"]], check=True)
+    subprocess.run([*torchrun(2), "/tmp/smoke.py"], env={**os.environ, **LOOPBACK_ENV}, check=True)
+    subprocess.run(["ls", "-la", f"{DATA_DIR}/kuairand-pure", f"{DATA_DIR}/kuairand-1k"], check=True)
 
 
 @app.local_entrypoint()
@@ -117,4 +122,9 @@ def main(user: str, script: str) -> None:
     path = Path(script)
     if path.stat().st_size > MAX_SCRIPT_BYTES:
         raise SystemExit(f"{script} pesa más de {MAX_SCRIPT_BYTES} bytes")
-    train.remote(path.read_text(), user)
+    text = path.read_text()
+    gpus, data = GPUS_LINE.search(text), DATA_LINE.search(text)
+    if not gpus or not data:
+        raise SystemExit(f'{script} tiene que declarar GPUS = 1 o 2 y DATA = "pure" o "1k" (ver ejemplos/)')
+    n = int(gpus.group(1))
+    train.with_options(gpu=f"{GPU}:{n}").remote(text, user, n, data.group(1))
