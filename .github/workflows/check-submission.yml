@@ -1,9 +1,13 @@
 name: check-submission
 
-# Valida el PR sin ejecutar el código del participante y sin acceso a secrets
-# (pull_request desde un fork corre con un token de solo lectura y sin secrets).
+# Valida el PR sin ejecutar el código del participante.
+#
+# pull_request_target: GitHub toma este archivo de main, no del PR, así que un PR no puede
+# cambiar el check para que pase. Ese evento puede ver secrets y escribir en el repo, por eso:
+# permisos de solo lectura, ningún secret, y del PR solo se leen archivos (git diff, stat,
+# py_compile compila sin ejecutar). Nunca ejecutes aquí código del PR.
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
 
 permissions:
@@ -16,6 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # Por defecto pull_request_target hace checkout de main: hay que pedir el commit del PR.
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Validar la entrega
