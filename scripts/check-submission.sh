@@ -17,7 +17,8 @@ fail() {
 
 [[ "$AUTHOR" =~ ^[A-Za-z0-9-]+$ ]] || fail "login inesperado: $AUTHOR"
 
-mapfile -t files < <(git diff --name-only "$BASE_SHA" HEAD)
+# Tres puntos: solo lo que cambió el PR desde que se separó de main (aunque main haya avanzado).
+mapfile -t files < <(git diff --name-only "$BASE_SHA...HEAD")
 ((${#files[@]} > 0)) || fail "El PR no cambia ningún archivo."
 
 for f in "${files[@]}"; do
