@@ -1,16 +1,14 @@
-"""v1: un two-tower de recuperación con las piezas básicas de TorchRec, en 1 GPU.
+"""v0: factorización de matrices, el punto de partida. PyTorch puro, sin TorchRec.
 
-    DATA_DIR=data/kuairand-pure python ejemplos/v1_two_tower.py
+    DATA_DIR=data/kuairand-pure python ejemplos/v0_mf.py
 
-Problema: dado un usuario (y los últimos videos que clicó), encontrar los videos que va a
-clicar. Un two-tower lo resuelve con dos redes ("torres") que convierten usuario y video en
-vectores; el puntaje es el producto punto. Los ids (usuario, video, autor, música) entran por
-tablas de embeddings, que son la mayor parte de los parámetros.
+Repaso de sistemas de recomendación: cada usuario y cada video es una fila de una tabla
+(nn.Embedding), y el puntaje de un par es el producto punto de sus dos filas. Entrenar es mover
+esas filas para que los clics reales den puntaje alto. No usa features (autor, música,
+historial): solo los ids. v1 parte de aquí y cambia cada fila por una red ("torre").
 
-De TorchRec usamos solo dos piezas:
-- KeyedJaggedTensor (KJT): un batch de ids de varias features, cada fila con su propio largo.
-- EmbeddingBagCollection (EBC): varias tablas de embeddings que se consultan de una vez.
-Todo lo demás (loop, optimizador, pérdida) es PyTorch normal.
+La pérdida es la misma de v1 (in-batch softmax con corrección logQ, explicada allí), para que
+la comparación v0 -> v1 mida solo el modelo.
 """
 
 # El runner de Modal lee estas dos líneas: cuántas GPUs pedir y qué dataset montar.
@@ -23,134 +21,62 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torchrec import EmbeddingBagCollection, EmbeddingBagConfig, KeyedJaggedTensor, PoolingType
 
 from workshop import evaluate, load_data, log, train_batches
 
 BATCH_SIZE = 4096
 EPOCHS = 3
-DIM = 64  # tamaño de cada embedding y de los vectores finales
-LR = 1e-3
+DIM = 64
+LR = 1e-2
 TEMPERATURE = 0.05
 
 device = torch.device("cuda")
-data = load_data()  # clics de KuaiRand, ya separados en train/test por tiempo
-
-# --------------------------------------------------------------------------------------
-# 1. Features -> KeyedJaggedTensor
-# --------------------------------------------------------------------------------------
-# train_batches() entrega, por cada batch, dos diccionarios de numpy:
-#   user: {"user_id": [B], "hist_video_id": [B, 20], ...}
-#   item: {"video_id": [B], "author_id": [B], "music_id": [B], ...}
-# El historial tiene largo variable: cada usuario clicó un número distinto de videos (-1 = no
-# hay). Rellenar con ceros desperdicia memoria y cómputo; la KJT guarda solo los ids reales.
-
-FEATURES = ["user_id", "hist_video_id", "video_id", "author_id", "music_id"]
+data = load_data()
 
 
-def make_kjt(features: dict[str, np.ndarray]) -> KeyedJaggedTensor:
-    """Ejemplo con 2 filas y 2 features:
-        user_id        [[7], [3]]           -> lengths [1, 1]
-        hist_video_id  [[5, 9, -1], [2, -1, -1]] -> lengths [2, 1]
-    KJT: keys=["user_id", "hist_video_id"], lengths=[1, 1, 2, 1], values=[7, 3, 5, 9, 2]
-    Una feature que no viene (p. ej. las del video, al calcular solo usuarios) va con largo 0.
-    """
-    n = len(next(iter(features.values())))
-    lengths, values = [], []
-    for name in FEATURES:
-        ids = features.get(name, np.full((n, 0), -1)).reshape(n, -1)
-        lengths.append((ids >= 0).sum(1))
-        values.append(ids[ids >= 0])
-    return KeyedJaggedTensor(
-        keys=FEATURES,
-        lengths=torch.from_numpy(np.concatenate(lengths)).int(),
-        values=torch.from_numpy(np.concatenate(values)).long(),
-    )
+class MF(nn.Module):
+    """Dos tablas: U (una fila por usuario) y V (una fila por video)."""
 
-
-# --------------------------------------------------------------------------------------
-# 2. Tablas de embeddings y modelo
-# --------------------------------------------------------------------------------------
-# Una tabla por tipo de id. num_embeddings = cuántos ids distintos hay (sale de los datos).
-# Una tabla puede servir a varias features: el video candidato y los videos del historial
-# usan la misma tabla de videos. Una EmbeddingBag "agrega" los ids de una fila en un solo
-# vector: el historial (20 videos) se vuelve el promedio de sus embeddings (MEAN).
-
-meta = data.meta  # tamaños de cada vocabulario
-tables = [
-    EmbeddingBagConfig(name="t_user", num_embeddings=meta["n_users"], embedding_dim=DIM, feature_names=["user_id"]),
-    EmbeddingBagConfig(
-        name="t_video",
-        num_embeddings=meta["n_videos"],
-        embedding_dim=DIM,
-        feature_names=["video_id", "hist_video_id"],
-        pooling=PoolingType.MEAN,
-    ),
-    EmbeddingBagConfig(name="t_author", num_embeddings=meta["n_authors"], embedding_dim=DIM, feature_names=["author_id"]),
-    EmbeddingBagConfig(name="t_music", num_embeddings=meta["n_music"], embedding_dim=DIM, feature_names=["music_id"]),
-]
-
-rows = sum(t.num_embeddings for t in tables)
-log(f"tablas: {rows:,} filas x {DIM} = {rows * DIM * 4 / 2**30:.2f} GB en fp32")
-
-USER_FEATURES = ["user_id", "hist_video_id"]
-ITEM_FEATURES = ["video_id", "author_id", "music_id"]
-
-
-class TwoTower(nn.Module):
-    def __init__(self, device):
+    def __init__(self, n_users: int, n_videos: int):
         super().__init__()
-        self.ebc = EmbeddingBagCollection(tables, device=device)
-        self.user_mlp = nn.Sequential(nn.Linear(DIM * len(USER_FEATURES), 256), nn.ReLU(), nn.Linear(256, DIM))
-        self.item_mlp = nn.Sequential(nn.Linear(DIM * len(ITEM_FEATURES), 256), nn.ReLU(), nn.Linear(256, DIM))
+        self.users = nn.Embedding(n_users, DIM)
+        self.videos = nn.Embedding(n_videos, DIM)
+        nn.init.normal_(self.users.weight, std=0.1)
+        nn.init.normal_(self.videos.weight, std=0.1)
 
-    def forward(self, kjt: KeyedJaggedTensor):
-        emb = self.ebc(kjt).to_dict()  # {feature: [B, DIM]}: una consulta para todas las tablas
-        u = self.user_mlp(torch.cat([emb[f] for f in USER_FEATURES], dim=1))
-        i = self.item_mlp(torch.cat([emb[f] for f in ITEM_FEATURES], dim=1))
-        return F.normalize(u, dim=1), F.normalize(i, dim=1)
+    def user_vec(self, user_ids):
+        return F.normalize(self.users(user_ids), dim=1)  # u: buscar la fila del usuario
 
-
-LOG_Q = torch.from_numpy(data.log_q).to(device)  # log(frecuencia de cada video en train)
+    def video_vec(self, video_ids):
+        return F.normalize(self.videos(video_ids), dim=1)  # v: buscar la fila del video
 
 
-def in_batch_softmax(u, i, video):
-    """Fila b: el video b es el positivo del usuario b; los videos de las demás filas del batch
-    hacen de negativos. Es una clasificación entre B clases."""
-    logits = u @ i.T / TEMPERATURE  # [B, B]: usuario b contra cada video del batch
-    # Corrección logQ: un video popular aparece en muchos batches y casi siempre como negativo,
-    # así que el modelo aprendería a hundirlo. Restar log(frecuencia) a su columna lo compensa.
-    logits = logits - LOG_Q[video][None, :]
-    return F.cross_entropy(logits, torch.arange(len(u), device=u.device))
-
-
-model = TwoTower(device).to(device)
+model = MF(data.meta["n_users"], data.meta["n_videos"]).to(device)
 optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+LOG_Q = torch.from_numpy(data.log_q).to(device)
 
-# --------------------------------------------------------------------------------------
-# 3. Entrenamiento y evaluación
-# --------------------------------------------------------------------------------------
+
+def ids(features, name):
+    return torch.from_numpy(features[name]).long().to(device)
+
 
 for epoch in range(EPOCHS):
     start, losses = time.time(), []
-    model.train()
     for user, item in train_batches(data, BATCH_SIZE, epoch):
-        u, i = model(make_kjt(user | item).to(device))
-        loss = in_batch_softmax(u, i, torch.from_numpy(item["video_id"]).long().to(device))
+        video = ids(item, "video_id")
+        u, v = model.user_vec(ids(user, "user_id")), model.video_vec(video)
+        logits = u @ v.T / TEMPERATURE - LOG_Q[video][None, :]  # puntaje = u · v (ver v1)
+        loss = F.cross_entropy(logits, torch.arange(len(u), device=device))
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
         losses.append(loss.item())
     log(f"epoch {epoch} | loss {np.mean(losses):.4f} | {len(losses) * BATCH_SIZE / (time.time() - start):,.0f} ej/s")
-
-    # recall@K: para cada usuario de test, ¿cuántos de los videos que clicó después del corte
-    # quedan entre los K más cercanos a su vector?
-    model.eval()
     log(
         "  "
         + evaluate(
             data,
-            embed_users=lambda user: model(make_kjt(user).to(device))[0],
-            embed_items=lambda item: model(make_kjt(item).to(device))[1],
+            embed_users=lambda user: model.user_vec(ids(user, "user_id")),
+            embed_items=lambda item: model.video_vec(ids(item, "video_id")),
         )
     )
