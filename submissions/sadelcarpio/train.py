@@ -154,3 +154,4 @@ for epoch in range(EPOCHS):
             embed_items=lambda item: model(make_kjt(item).to(device))[1],
         )
     )
+# prueba del check (valido)
