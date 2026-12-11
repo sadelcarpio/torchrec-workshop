@@ -29,7 +29,7 @@ from workshop import evaluate, load_data, log, train_batches
 
 BATCH_SIZE = 4096
 EPOCHS = 3
-DIM = 64  # tamaño de cada embedding y de los vectores finales
+DIM = 128  # tamaño de cada embedding y de los vectores finales
 LR = 1e-3
 TEMPERATURE = 0.05
 
